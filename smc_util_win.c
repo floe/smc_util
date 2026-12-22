@@ -1,11 +1,14 @@
 /*
  * Apple System Management Control (SMC) Utility - Windows implementation
  *
- * Uses the AppleSMC device exposed by the Apple Boot Camp driver:
- *     \\.\APPLESMC
+ * Talks to the legacy Intel Mac SMC through its hardware I/O ports:
+ *     data port:          0x300
+ *     command/status port: 0x304
  *
- * This file is separate from smc_util.c because the latter uses IOKit.
- * Build with build_windows.bat from an x64 Native Tools Command Prompt.
+ * Port access is provided by the external InpOutx64.dll / InpOutx64.sys
+ * package. This is not an Apple Boot Camp device interface.
+ *
+ * Build as x64 with build_windows.bat. Put InpOutx64.dll beside the EXE.
  */
 
 #define WIN32_LEAN_AND_MEAN
@@ -18,19 +21,28 @@
 
 #define VERSION "1"
 
-#define IOCTL_SMC_READ_KEY       0x220000u
-#define IOCTL_SMC_WRITE_KEY      0x220004u
-#define IOCTL_SMC_READ_INDEX     0x220008u
-#define IOCTL_SMC_READ_KEYINFO   0x22000Cu
+#define SMC_DATA_PORT 0x300
+#define SMC_CMD_PORT  0x304
 
+#define SMC_STATUS_AWAITING_DATA 0x01
+#define SMC_STATUS_IB_CLOSED     0x02
+#define SMC_STATUS_BUSY          0x04
+
+#define SMC_READ_CMD             0x10
+#define SMC_WRITE_CMD            0x11
+#define SMC_GET_KEY_BY_INDEX_CMD 0x12
+#define SMC_GET_KEY_TYPE_CMD     0x13
+
+#define SMC_MIN_WAIT_US 8
 #define SMC_KEY_LEN 4
 #define SMC_DATA_LEN 32
+#define SMC_KEY_INFO_LEN 6
 
-#define DATATYPE_FPE2   "fpe2"
-#define DATATYPE_UINT8  "ui8 "
-#define DATATYPE_UINT16 "ui16"
-#define DATATYPE_UINT32 "ui32"
-#define DATATYPE_CHARSTAR "ch8*"
+#define DATATYPE_FPE2      "fpe2"
+#define DATATYPE_UINT8     "ui8 "
+#define DATATYPE_UINT16    "ui16"
+#define DATATYPE_UINT32    "ui32"
+#define DATATYPE_CHARSTAR  "ch8*"
 
 enum {
     OP_NONE,
@@ -40,24 +52,9 @@ enum {
     OP_WRITE
 };
 
-#pragma pack(push, 1)
-typedef struct {
-    uint8_t dataSize;
-    uint32_t dataType;
-    uint8_t dataAttributes;
-} SMCKeyInfo;
-
-typedef struct {
-    uint32_t key;
-    uint8_t dataSize;
-} SMCReadRequest;
-
-typedef struct {
-    uint32_t key;
-    uint8_t dataSize;
-    uint8_t bytes[SMC_DATA_LEN];
-} SMCWriteRequest;
-#pragma pack(pop)
+typedef SHORT (WINAPI *Inp32Function)(SHORT portAddress);
+typedef void (WINAPI *Out32Function)(SHORT portAddress, SHORT data);
+typedef BOOL (WINAPI *IsInpOutDriverOpenFunction)(void);
 
 typedef struct {
     char key[SMC_KEY_LEN + 1];
@@ -66,21 +63,381 @@ typedef struct {
     uint8_t bytes[SMC_DATA_LEN];
 } SMCVal;
 
-static HANDLE smcHandle = INVALID_HANDLE_VALUE;
+static HMODULE inpOutModule = NULL;
+static Inp32Function inp32 = NULL;
+static Out32Function out32 = NULL;
+static IsInpOutDriverOpenFunction isInpOutDriverOpen = NULL;
+static LARGE_INTEGER performanceFrequency;
 
-/* Windows is little-endian: this gives the driver the four key bytes in
- * memory order, e.g. "F0Ac" becomes bytes 46 30 41 63. */
-static uint32_t keyToRaw(const char key[SMC_KEY_LEN])
+static uint8_t portRead(uint16_t port)
 {
-    uint32_t raw;
-    memcpy(&raw, key, SMC_KEY_LEN);
-    return raw;
+    return (uint8_t)inp32((SHORT)port);
 }
 
-static void rawToKey(uint32_t raw, char key[SMC_KEY_LEN + 1])
+static void portWrite(uint16_t port, uint8_t value)
 {
-    memcpy(key, &raw, SMC_KEY_LEN);
+    out32((SHORT)port, (SHORT)value);
+}
+
+/* Busy-wait for a short interval using the high-resolution performance
+ * counter. SMC handshakes use microsecond-scale delays; Sleep(1) is too coarse. */
+static void delayMicroseconds(uint32_t microseconds)
+{
+    LARGE_INTEGER start;
+    LARGE_INTEGER now;
+    LONGLONG ticks;
+
+    QueryPerformanceCounter(&start);
+    ticks = (performanceFrequency.QuadPart * (LONGLONG)microseconds + 999999) / 1000000;
+
+    do {
+        QueryPerformanceCounter(&now);
+        YieldProcessor();
+    } while (now.QuadPart - start.QuadPart < ticks);
+}
+
+/* Wait until (status & mask) == value. The argument order mirrors the
+ * Linux applesmc driver's wait_status(value, mask). */
+static int waitStatus(uint8_t value, uint8_t mask)
+{
+    uint32_t delayUs = SMC_MIN_WAIT_US;
+    int i;
+
+    for (i = 0; i < 24; ++i) {
+        uint8_t status = portRead(SMC_CMD_PORT);
+
+        if ((status & mask) == value)
+            return 1;
+
+        delayMicroseconds(delayUs);
+        if (i > 9)
+            delayUs <<= 1;
+    }
+
+    SetLastError(ERROR_TIMEOUT);
+    return 0;
+}
+
+static int sendCommand(uint8_t command)
+{
+    if (!waitStatus(0, SMC_STATUS_IB_CLOSED))
+        return 0;
+
+    portWrite(SMC_CMD_PORT, command);
+    return 1;
+}
+
+static int sendByte(uint8_t value, uint16_t port)
+{
+    /* Wait for the input buffer to open, then for the controller's busy
+     * handshake before placing the next byte on the data port. */
+    if (!waitStatus(0, SMC_STATUS_IB_CLOSED))
+        return 0;
+    if (!waitStatus(SMC_STATUS_BUSY, SMC_STATUS_BUSY))
+        return 0;
+
+    portWrite(port, value);
+    return 1;
+}
+
+static int smcIsSane(void)
+{
+    /* A stuck BUSY bit can sometimes be cleared by issuing a READ command. */
+    if (waitStatus(0, SMC_STATUS_BUSY))
+        return 1;
+
+    if (!sendCommand(SMC_READ_CMD))
+        return 0;
+
+    return waitStatus(0, SMC_STATUS_BUSY);
+}
+
+static int sendArgument(const uint8_t key[SMC_KEY_LEN])
+{
+    int i;
+
+    for (i = 0; i < SMC_KEY_LEN; ++i) {
+        if (!sendByte(key[i], SMC_DATA_PORT))
+            return 0;
+    }
+
+    return 1;
+}
+
+/* Low-level SMC transaction. The four-byte argument is either an ASCII key
+ * (for example "FNum") or a big-endian key index for command 0x12. */
+static int readSMC(uint8_t command,
+                   const uint8_t argument[SMC_KEY_LEN],
+                   uint8_t *buffer,
+                   uint8_t length)
+{
+    int i;
+
+    if (length > SMC_DATA_LEN || (length != 0 && buffer == NULL)) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+
+    if (!smcIsSane())
+        return 0;
+
+    if (!sendCommand(command) || !sendArgument(argument))
+        return 0;
+
+    /* Older SMCs expect the requested data length. */
+    if (!sendByte(length, SMC_DATA_PORT))
+        return 0;
+
+    for (i = 0; i < length; ++i) {
+        if (!waitStatus(SMC_STATUS_AWAITING_DATA | SMC_STATUS_BUSY,
+                        SMC_STATUS_AWAITING_DATA | SMC_STATUS_BUSY))
+            return 0;
+
+        buffer[i] = portRead(SMC_DATA_PORT);
+    }
+
+    /* Drain any residual bytes, as the Linux driver does, then wait for the
+     * controller to leave BUSY state before the next transaction. */
+    for (i = 0; i < 16; ++i) {
+        uint8_t status;
+
+        delayMicroseconds(SMC_MIN_WAIT_US);
+        status = portRead(SMC_CMD_PORT);
+        if ((status & SMC_STATUS_AWAITING_DATA) == 0)
+            break;
+
+        (void)portRead(SMC_DATA_PORT);
+    }
+
+    return waitStatus(0, SMC_STATUS_BUSY);
+}
+
+static int writeSMC(uint8_t command,
+                    const uint8_t argument[SMC_KEY_LEN],
+                    const uint8_t *buffer,
+                    uint8_t length)
+{
+    int i;
+
+    if (length > SMC_DATA_LEN || (length != 0 && buffer == NULL)) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+
+    if (!smcIsSane())
+        return 0;
+
+    if (!sendCommand(command) || !sendArgument(argument))
+        return 0;
+
+    if (!sendByte(length, SMC_DATA_PORT))
+        return 0;
+
+    for (i = 0; i < length; ++i) {
+        if (!sendByte(buffer[i], SMC_DATA_PORT))
+            return 0;
+    }
+
+    return waitStatus(0, SMC_STATUS_BUSY);
+}
+
+static int SMCOpen(void)
+{
+    inpOutModule = LoadLibraryW(L"InpOutx64.dll");
+    if (inpOutModule == NULL) {
+        DWORD error = GetLastError();
+        fprintf(stderr,
+                "Error: could not load InpOutx64.dll (Windows error %lu).\n"
+                "Download the x64 InpOut binaries and place InpOutx64.dll\n"
+                "beside smc_util.exe.\n",
+                (unsigned long)error);
+        return 0;
+    }
+
+    inp32 = (Inp32Function)GetProcAddress(inpOutModule, "Inp32");
+    out32 = (Out32Function)GetProcAddress(inpOutModule, "Out32");
+    isInpOutDriverOpen = (IsInpOutDriverOpenFunction)
+        GetProcAddress(inpOutModule, "IsInpOutDriverOpen");
+
+    if (inp32 == NULL || out32 == NULL || isInpOutDriverOpen == NULL) {
+        fprintf(stderr,
+                "Error: InpOutx64.dll is missing one or more required exports.\n"
+                "Use the x64 InpOutx64.dll from the Highrez InpOut package.\n");
+        SetLastError(ERROR_PROC_NOT_FOUND);
+        FreeLibrary(inpOutModule);
+        inpOutModule = NULL;
+        return 0;
+    }
+
+    /* InpOut installs its embedded kernel driver when the DLL is first loaded.
+     * That first run requires an elevated command prompt. */
+    if (!isInpOutDriverOpen()) {
+        fprintf(stderr,
+                "Error: the InpOutx64 kernel driver did not open.\n"
+                "Run this utility from an Administrator command prompt once\n"
+                "so InpOut can install/start its driver, then try again.\n");
+        SetLastError(ERROR_ACCESS_DENIED);
+        FreeLibrary(inpOutModule);
+        inpOutModule = NULL;
+        inp32 = NULL;
+        out32 = NULL;
+        isInpOutDriverOpen = NULL;
+        return 0;
+    }
+
+    if (!QueryPerformanceFrequency(&performanceFrequency) ||
+        performanceFrequency.QuadPart <= 0) {
+        fprintf(stderr, "Error: high-resolution performance counter unavailable.\n");
+        SetLastError(ERROR_NOT_SUPPORTED);
+        FreeLibrary(inpOutModule);
+        inpOutModule = NULL;
+        inp32 = NULL;
+        out32 = NULL;
+        isInpOutDriverOpen = NULL;
+        return 0;
+    }
+
+    return 1;
+}
+
+static void SMCClose(void)
+{
+    if (inpOutModule != NULL)
+        FreeLibrary(inpOutModule);
+
+    inpOutModule = NULL;
+    inp32 = NULL;
+    out32 = NULL;
+    isInpOutDriverOpen = NULL;
+}
+
+static int SMCReadKeyInfo(const char key[SMC_KEY_LEN], uint8_t *dataSize,
+                          char dataType[SMC_KEY_LEN + 1], uint8_t *attributes)
+{
+    uint8_t info[SMC_KEY_INFO_LEN] = { 0 };
+
+    if (!readSMC(SMC_GET_KEY_TYPE_CMD, (const uint8_t *)key,
+                 info, (uint8_t)sizeof(info)))
+        return 0;
+
+    if (info[0] > SMC_DATA_LEN) {
+        SetLastError(ERROR_INVALID_DATA);
+        return 0;
+    }
+
+    *dataSize = info[0];
+    memcpy(dataType, &info[1], SMC_KEY_LEN);
+    dataType[SMC_KEY_LEN] = '\0';
+    if (attributes != NULL)
+        *attributes = info[5];
+
+    return 1;
+}
+
+static int SMCReadKey(const char *key, SMCVal *value)
+{
+    uint8_t dataSize = 0;
+    uint8_t attributes = 0;
+
+    if (strlen(key) != SMC_KEY_LEN) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+
+    memset(value, 0, sizeof(*value));
+    memcpy(value->key, key, SMC_KEY_LEN);
+
+    if (!SMCReadKeyInfo(key, &dataSize, value->dataType, &attributes))
+        return 0;
+
+    (void)attributes;
+    value->dataSize = dataSize;
+    if (dataSize == 0)
+        return 1;
+
+    if (!readSMC(SMC_READ_CMD, (const uint8_t *)key,
+                 value->bytes, dataSize))
+        return 0;
+
+    return 1;
+}
+
+static int SMCWriteKey(const SMCVal *value)
+{
+    uint8_t expectedSize = 0;
+    uint8_t attributes = 0;
+    char dataType[SMC_KEY_LEN + 1];
+
+    if (strlen(value->key) != SMC_KEY_LEN ||
+        value->dataSize == 0 || value->dataSize > SMC_DATA_LEN) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+
+    if (!SMCReadKeyInfo(value->key, &expectedSize, dataType, &attributes))
+        return 0;
+
+    (void)attributes;
+    if (expectedSize != value->dataSize) {
+        fprintf(stderr, "Error: key %s expects %u byte(s), got %lu.\n",
+                value->key, (unsigned int)expectedSize,
+                (unsigned long)value->dataSize);
+        SetLastError(ERROR_INVALID_DATA);
+        return 0;
+    }
+
+    return writeSMC(SMC_WRITE_CMD, (const uint8_t *)value->key,
+                    value->bytes, (uint8_t)value->dataSize);
+}
+
+static int SMCReadKeyByIndex(uint32_t index, char key[SMC_KEY_LEN + 1])
+{
+    uint8_t indexBytes[SMC_KEY_LEN];
+    uint8_t rawKey[SMC_KEY_LEN];
+
+    indexBytes[0] = (uint8_t)((index >> 24) & 0xff);
+    indexBytes[1] = (uint8_t)((index >> 16) & 0xff);
+    indexBytes[2] = (uint8_t)((index >> 8) & 0xff);
+    indexBytes[3] = (uint8_t)(index & 0xff);
+
+    if (!readSMC(SMC_GET_KEY_BY_INDEX_CMD, indexBytes, rawKey,
+                 (uint8_t)sizeof(rawKey)))
+        return 0;
+
+    memcpy(key, rawKey, SMC_KEY_LEN);
     key[SMC_KEY_LEN] = '\0';
+    return 1;
+}
+
+static uint32_t SMCReadIndexCount(void)
+{
+    SMCVal value;
+
+    if (!SMCReadKey("#KEY", &value)) {
+        fprintf(stderr, "Error: could not read #KEY.\n");
+        return 0;
+    }
+
+    if (value.dataSize != 4) {
+        fprintf(stderr, "Error: #KEY returned %lu bytes; expected 4.\n",
+                (unsigned long)value.dataSize);
+        SetLastError(ERROR_INVALID_DATA);
+        return 0;
+    }
+
+    {
+        uint32_t count = (uint32_t)(((uint32_t)value.bytes[0] << 24) |
+                                    ((uint32_t)value.bytes[1] << 16) |
+                                    ((uint32_t)value.bytes[2] << 8) |
+                                    (uint32_t)value.bytes[3]);
+        if (count > 65536u) {
+            fprintf(stderr, "Error: SMC reported an implausible key count (%lu).\n",
+                    (unsigned long)count);
+            SetLastError(ERROR_INVALID_DATA);
+            return 0;
+        }
+        return count;
+    }
 }
 
 static uint32_t readBigEndian(const uint8_t *bytes, uint32_t size)
@@ -100,161 +457,6 @@ static uint32_t readBigEndian(const uint8_t *bytes, uint32_t size)
 static double readFPE2(const SMCVal *value)
 {
     return (double)readBigEndian(value->bytes, value->dataSize) / 4.0;
-}
-
-static int SMCOpen(void)
-{
-    smcHandle = CreateFileW(L"\\\\.\\APPLESMC",
-                            GENERIC_READ | GENERIC_WRITE,
-                            FILE_SHARE_READ | FILE_SHARE_WRITE,
-                            NULL,
-                            OPEN_EXISTING,
-                            FILE_ATTRIBUTE_NORMAL,
-                            NULL);
-
-    if (smcHandle == INVALID_HANDLE_VALUE) {
-        DWORD error = GetLastError();
-        fprintf(stderr,
-                "Error: cannot open \\\\.\\APPLESMC (Windows error %lu).\n"
-                "The AppleSMC Boot Camp driver may be missing/stopped, or another\n"
-                "SMC utility may already have the device open. Check: sc query AppleSMC\n",
-                (unsigned long)error);
-        return 0;
-    }
-
-    return 1;
-}
-
-static void SMCClose(void)
-{
-    if (smcHandle != INVALID_HANDLE_VALUE) {
-        CloseHandle(smcHandle);
-        smcHandle = INVALID_HANDLE_VALUE;
-    }
-}
-
-static int SMCReadKeyInfo(uint32_t key, SMCKeyInfo *info)
-{
-    DWORD bytesReturned = 0;
-
-    memset(info, 0, sizeof(*info));
-    if (!DeviceIoControl(smcHandle,
-                         IOCTL_SMC_READ_KEYINFO,
-                         &key, sizeof(key),
-                         info, sizeof(*info),
-                         &bytesReturned, NULL))
-        return 0;
-
-    return bytesReturned == sizeof(*info);
-}
-
-static int SMCReadKey(const char *key, SMCVal *value)
-{
-    uint32_t rawKey;
-    SMCKeyInfo keyInfo;
-    SMCReadRequest request;
-    DWORD bytesReturned = 0;
-
-    if (strlen(key) != SMC_KEY_LEN)
-        return 0;
-
-    memset(value, 0, sizeof(*value));
-    memcpy(value->key, key, SMC_KEY_LEN);
-    rawKey = keyToRaw(key);
-
-    if (!SMCReadKeyInfo(rawKey, &keyInfo))
-        return 0;
-
-    if (keyInfo.dataSize > SMC_DATA_LEN)
-        return 0;
-
-    value->dataSize = keyInfo.dataSize;
-    memcpy(value->dataType, &keyInfo.dataType, SMC_KEY_LEN);
-    value->dataType[SMC_KEY_LEN] = '\0';
-
-    if (keyInfo.dataSize == 0)
-        return 1;
-
-    request.key = rawKey;
-    request.dataSize = keyInfo.dataSize;
-
-    if (!DeviceIoControl(smcHandle,
-                         IOCTL_SMC_READ_KEY,
-                         &request, sizeof(request),
-                         value->bytes, sizeof(value->bytes),
-                         &bytesReturned, NULL))
-        return 0;
-
-    return bytesReturned == keyInfo.dataSize;
-}
-
-static int SMCWriteKey(const SMCVal *value)
-{
-    uint32_t rawKey;
-    SMCKeyInfo keyInfo;
-    SMCWriteRequest request;
-    uint8_t response = 0;
-    DWORD bytesReturned = 0;
-    DWORD inputSize;
-
-    if (strlen(value->key) != SMC_KEY_LEN ||
-        value->dataSize == 0 || value->dataSize > SMC_DATA_LEN)
-        return 0;
-
-    rawKey = keyToRaw(value->key);
-    if (!SMCReadKeyInfo(rawKey, &keyInfo))
-        return 0;
-
-    if (keyInfo.dataSize != value->dataSize) {
-        fprintf(stderr, "Error: key %s expects %u byte(s), got %lu.\n",
-                value->key, (unsigned int)keyInfo.dataSize,
-                (unsigned long)value->dataSize);
-        return 0;
-    }
-
-    memset(&request, 0, sizeof(request));
-    request.key = rawKey;
-    request.dataSize = (uint8_t)value->dataSize;
-    memcpy(request.bytes, value->bytes, value->dataSize);
-    inputSize = (DWORD)(5u + value->dataSize);
-
-    if (!DeviceIoControl(smcHandle,
-                         IOCTL_SMC_WRITE_KEY,
-                         &request, inputSize,
-                         &response, sizeof(response),
-                         &bytesReturned, NULL))
-        return 0;
-
-    return bytesReturned == sizeof(response);
-}
-
-static int SMCReadKeyByIndex(uint32_t index, char key[SMC_KEY_LEN + 1])
-{
-    uint32_t rawKey = 0;
-    DWORD bytesReturned = 0;
-
-    if (!DeviceIoControl(smcHandle,
-                         IOCTL_SMC_READ_INDEX,
-                         &index, sizeof(index),
-                         &rawKey, sizeof(rawKey),
-                         &bytesReturned, NULL) ||
-        bytesReturned != sizeof(rawKey))
-        return 0;
-
-    rawToKey(rawKey, key);
-    return 1;
-}
-
-static uint32_t SMCReadIndexCount(void)
-{
-    SMCVal value;
-
-    if (!SMCReadKey("#KEY", &value)) {
-        fprintf(stderr, "Error: could not read #KEY.\n");
-        return 0;
-    }
-
-    return readBigEndian(value.bytes, value.dataSize);
 }
 
 static void printBytesHex(const SMCVal *value)
@@ -320,6 +522,11 @@ static void SMCPrintFans(void)
     }
 
     totalFans = readBigEndian(value.bytes, value.dataSize);
+    if (totalFans > 32u) {
+        fprintf(stderr, "Error: SMC reported an implausible fan count (%lu).\n",
+                (unsigned long)totalFans);
+        return;
+    }
     printf("Total fans in system: %lu\n", (unsigned long)totalFans);
 
     for (i = 0; i < totalFans; ++i) {

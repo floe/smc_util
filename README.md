@@ -41,28 +41,36 @@ directory, and run:
 build_windows.bat
 ```
 
-This creates `smc_util.exe`. The `-l`, `-f`, `-k`, `-r`, and `-w` options work
-like the macOS utility. For example:
+This creates `smc_util.exe`.
+
+### Port-I/O dependency
+
+Download the **x64 InpOut binaries** from
+<https://www.highrez.co.uk/downloads/inpout32/> and copy `InpOutx64.dll` beside
+`smc_util.exe`. Use the x64 DLL, not `InpOut32.dll`. The DLL contains the
+corresponding kernel driver and installs/opens it when first loaded; run the
+utility from an **Administrator command prompt** for the first run.
+
+InpOut is legacy software and is no longer actively maintained. Its author
+reports testing through Windows 10 and says Windows 11 is untested. Windows
+security policy may prevent its driver from loading. Review the driver source
+and trust the package before installing it: port-I/O drivers grant privileged
+hardware access.
+
+### Test
+
+Start with a read-only query:
 
 ```
-smc_util.exe -k MVHR -w 01
-smc_util.exe -k MVMR -w 02
+smc_util.exe -k FNum -r
+smc_util.exe -k "#KEY" -r
 ```
 
-The AppleSMC driver must be installed and running. Check it from Command Prompt
-with `sc query AppleSMC`; if it is installed but stopped, start it from an
-elevated Command Prompt with `sc start AppleSMC`. Close other SMC utilities
-before running this one. The utility does not install or bundle Apple's driver.
+The usual `-l`, `-f`, `-k`, `-r`, and `-w` options are supported. Do not try
+`tdm_on.bat` or other writes until a read-only query succeeds. Close other SMC
+utilities while testing so they do not interfere with SMC transactions.
 
-`tdm_on.bat` and `tdm_off.bat` are Windows equivalents of the Linux scripts.
-They invoke `smc_util.exe` from the same directory.
-
-**Compatibility note:** this Windows transport uses the `\\.\APPLESMC`
-DeviceIoControl interface. It is known from Windows SMC software on later
-Intel Macs, but has not been verified against the Boot Camp driver version on
-the mid-2010 iMac mentioned above. Apple also states that Target Display Mode
-does not support Boot Camp/Windows. Treat this as an experimental workaround,
-not a guaranteed Windows feature.
+`tdm_on.bat` and `tdm_off.bat` invoke `smc_util.exe` from the same directory.
 
  _Note_: This was tested on a mid-2010 27" iMac running Yosemite and Ubuntu 16.04. Any other model/OS combo might behave differently.
  
