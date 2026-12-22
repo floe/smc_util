@@ -5,10 +5,11 @@
  *     data port:          0x300
  *     command/status port: 0x304
  *
- * Port access is provided by the external InpOutx64.dll / InpOutx64.sys
- * package. This is not an Apple Boot Camp device interface.
+ * Port access is provided by the external Highrez InpOut package.
+ * This is not an Apple Boot Camp device interface.
  *
- * Build as x64 with build_windows.bat. Put InpOutx64.dll beside the EXE.
+ * x86 builds load InpOut32.dll; x64 builds load InpOutx64.dll.
+ * Put the DLL matching the executable beside it.
  */
 
 #define WIN32_LEAN_AND_MEAN
@@ -51,6 +52,16 @@ enum {
     OP_READ_FAN,
     OP_WRITE
 };
+
+#ifdef _WIN64
+#define INPOUT_DLL_W       L"InpOutx64.dll"
+#define INPOUT_DLL_NAME    "InpOutx64.dll"
+#define INPOUT_ARCH_NAME   "x64"
+#else
+#define INPOUT_DLL_W       L"InpOut32.dll"
+#define INPOUT_DLL_NAME    "InpOut32.dll"
+#define INPOUT_ARCH_NAME   "x86"
+#endif
 
 typedef SHORT (WINAPI *Inp32Function)(SHORT portAddress);
 typedef void (WINAPI *Out32Function)(SHORT portAddress, SHORT data);
@@ -243,14 +254,15 @@ static int writeSMC(uint8_t command,
 
 static int SMCOpen(void)
 {
-    inpOutModule = LoadLibraryW(L"InpOutx64.dll");
+    inpOutModule = LoadLibraryW(INPOUT_DLL_W);
     if (inpOutModule == NULL) {
         DWORD error = GetLastError();
         fprintf(stderr,
-                "Error: could not load InpOutx64.dll (Windows error %lu).\n"
-                "Download the x64 InpOut binaries and place InpOutx64.dll\n"
-                "beside smc_util.exe.\n",
-                (unsigned long)error);
+                "Error: could not load %s (Windows error %lu).\n"
+                "This is the DLL required by the %s executable.\n"
+                "Place %s beside this executable.\n",
+                INPOUT_DLL_NAME, (unsigned long)error,
+                INPOUT_ARCH_NAME, INPOUT_DLL_NAME);
         return 0;
     }
 
@@ -261,8 +273,9 @@ static int SMCOpen(void)
 
     if (inp32 == NULL || out32 == NULL || isInpOutDriverOpen == NULL) {
         fprintf(stderr,
-                "Error: InpOutx64.dll is missing one or more required exports.\n"
-                "Use the x64 InpOutx64.dll from the Highrez InpOut package.\n");
+                "Error: %s is missing one or more required exports.\n"
+                "Use the matching %s DLL from the Highrez InpOut package.\n",
+                INPOUT_DLL_NAME, INPOUT_ARCH_NAME);
         SetLastError(ERROR_PROC_NOT_FOUND);
         FreeLibrary(inpOutModule);
         inpOutModule = NULL;
@@ -273,9 +286,10 @@ static int SMCOpen(void)
      * That first run requires an elevated command prompt. */
     if (!isInpOutDriverOpen()) {
         fprintf(stderr,
-                "Error: the InpOutx64 kernel driver did not open.\n"
+                "Error: the InpOut driver required by %s did not open.\n"
                 "Run this utility from an Administrator command prompt once\n"
-                "so InpOut can install/start its driver, then try again.\n");
+                "so InpOut can install/start its driver, then try again.\n",
+                INPOUT_DLL_NAME);
         SetLastError(ERROR_ACCESS_DENIED);
         FreeLibrary(inpOutModule);
         inpOutModule = NULL;
