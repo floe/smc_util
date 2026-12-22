@@ -4,24 +4,34 @@ setlocal EnableExtensions
 rem Build both Windows 7-compatible targets from one x64-hosted VS prompt.
 rem The x86 build uses InpOut32.dll; the x64 build uses InpOutx64.dll.
 
-if not defined VSINSTALLDIR (
-    echo Run this script from a Visual Studio x64 Native Tools Command Prompt.
-    exit /b 1
-)
+if not defined VSINSTALLDIR goto :missing_vs
 
 set "VCVARS=%VSINSTALLDIR%VC\Auxiliary\Build\vcvarsall.bat"
-if not exist "%VCVARS%" set "VCVARS=%VSINSTALLDIR%VC\vcvarsall.bat"
-if not exist "%VCVARS%" (
-    echo Could not find vcvarsall.bat under:
-    echo   %VSINSTALLDIR%VC\
-    exit /b 1
-)
+if exist "%VCVARS%" goto :vcvars_found
+
+set "VCVARS=%VSINSTALLDIR%VC\vcvarsall.bat"
+if exist "%VCVARS%" goto :vcvars_found
+
+goto :missing_vcvars
+
+:missing_vs
+echo Run this script from a Visual Studio x64 Native Tools Command Prompt.
+exit /b 1
+
+:missing_vcvars
+echo Could not find vcvarsall.bat under:
+echo "%VSINSTALLDIR%VC\"
+exit /b 1
+
+:vcvars_found
+set "PROJECT_DIR=%CD%"
 
 echo.
 echo === Building native x64 executable ===
 call "%VCVARS%" amd64
 if errorlevel 1 exit /b %errorlevel%
 
+cd /d "%PROJECT_DIR%"
 cl /nologo /TC /W4 /O2 /MT ^
    /D_CRT_SECURE_NO_WARNINGS ^
    /D_WIN32_WINNT=0x0601 ^
@@ -35,6 +45,7 @@ echo === Building x86 executable (runs on x86 and x64 Windows) ===
 call "%VCVARS%" amd64_x86
 if errorlevel 1 exit /b %errorlevel%
 
+cd /d "%PROJECT_DIR%"
 cl /nologo /TC /W4 /O2 /MT ^
    /D_CRT_SECURE_NO_WARNINGS ^
    /D_WIN32_WINNT=0x0601 ^
