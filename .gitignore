@@ -5,6 +5,3 @@ smc_util.dSYM/
 SmcDumpKey
 listdump*
 _meta*.py
-*.patch
-*.diff
-*.apply_patch
