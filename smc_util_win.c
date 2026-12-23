@@ -24,6 +24,7 @@
 
 #define SMC_DATA_PORT 0x300
 #define SMC_CMD_PORT  0x304
+#define SMC_ERR_PORT  0x31E
 
 #define SMC_STATUS_AWAITING_DATA 0x01
 #define SMC_STATUS_IB_CLOSED     0x02
@@ -690,8 +691,11 @@ int main(int argc, char **argv)
         if (SMCReadKey(key, &value))
             printVal(&value);
         else {
-            fprintf(stderr, "Error: SMCReadKey(%s) failed (Windows error %lu).\n",
-                    key, (unsigned long)GetLastError());
+            DWORD error = GetLastError();
+            uint8_t status = portRead(SMC_CMD_PORT);
+            uint8_t result = portRead(SMC_ERR_PORT);
+            fprintf(stderr, "Error: SMCReadKey(%s) failed (Windows error %lu, status %02x, SMC result %02x).\n",
+                    key, (unsigned long)error, status, result);
             exitCode = 1;
         }
         break;
