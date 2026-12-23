@@ -3,3 +3,5 @@ xcuserdata
 smc_util
 smc_util.dSYM/
 SmcDumpKey
+listdump*
+_meta*.py
